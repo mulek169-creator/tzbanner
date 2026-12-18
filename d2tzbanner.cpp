@@ -53,6 +53,7 @@ static int   g_seconds = 10;
 static int   g_fontTitle = 1, g_fontName = 4;
 static int   g_colTitle = 11, g_colName = 0;   // 11 = fioletowy, 0 = bialy
 static int   g_yPercent = 16;
+static int   g_titleDx = 16;     // korekta poziomia tytulu (GetTextSize daje dla tej czcionki za duza szerokosc)
 static wchar_t g_title[64] = L"TERROR ZONE";
 
 // stan
@@ -65,6 +66,60 @@ static wchar_t g_name[100];          // pelna nazwa (z [names] w ini albo krotka
 static wchar_t g_line1[100], g_line2[100];
 static bool    g_laid;               // czy nazwa jest juz podzielona na linie
 static char    g_ini[MAX_PATH];
+
+// ---- komunikaty faz strefy na czacie (jak w D2R) ----
+static const DWORD Q_END     = 0x585F8;   // 64 bit: koniec strefy (sekundy)
+static const DWORD Q_PRINT   = 0x5BA24;   // wskaznik funkcji PrintGameString (cdecl: wchar_t* tekst, int kolor)
+typedef void (__cdecl *PrintFn)(const wchar_t*, int);
+static int      g_phase = 1;              // ini: phase_messages
+static bool     g_haveTrk;
+static DWORD    g_trkStart, g_trkEnd;
+static int      g_phaseMask;
+static bool     g_fadeSent;
+static wchar_t  g_trkName[100];
+
+static DWORD NowSec() {
+    FILETIME ft; GetSystemTimeAsFileTime(&ft);
+    ULONGLONG t = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    return (DWORD)(t / 10000000ULL - 11644473600ULL);
+}
+static void FullName(int zone, wchar_t* out, int cap) {
+    const char* n = (const char*)(g_qol + Q_NAMES + zone * 40);
+    char full[200]; full[0] = 0;
+    GetPrivateProfileStringA("names", n, "", full, sizeof full, g_ini);
+    const char* src = full[0] ? full : n;
+    int i = 0;
+    for (; i < cap - 1 && src[i]; i++) out[i] = (wchar_t)(unsigned char)src[i];
+    out[i] = 0;
+}
+static void Chat(const wchar_t* a, const wchar_t* b, const wchar_t* c) {
+    PrintFn fn = *(PrintFn*)(g_qol + Q_PRINT);
+    if (!fn) return;
+    wchar_t buf[220]; int k = 0;
+    buf[k++] = 0xFF; buf[k++] = L'c'; buf[k++] = L';';           // fioletowy jak w D2R
+    for (const wchar_t* p = a; p && *p && k < 200; p++) buf[k++] = *p;
+    for (const wchar_t* p = b; p && *p && k < 215; p++) buf[k++] = *p;
+    for (const wchar_t* p = c; p && *p && k < 218; p++) buf[k++] = *p;
+    buf[k] = 0;
+    Log("czat: %ls", buf + 3);
+    fn(buf, 0);
+}
+static void PhaseMessages(bool ann, int zone, DWORD sLo) {
+    if (!g_phase || !ann) return;
+    if (!g_haveTrk || g_trkStart != sLo) {
+        g_haveTrk = true; g_trkStart = sLo; g_phaseMask = 0; g_fadeSent = false;
+        g_trkEnd = *(DWORD*)(g_qol + Q_END);
+        FullName(zone, g_trkName, 100);
+        Log("faza: nowa strefa start=%lu end=%lu \"%ls\"", (unsigned long)sLo, (unsigned long)g_trkEnd, g_trkName);
+    }
+    if (g_trkEnd - g_trkStart < 240u) return;                      // krotkie okna: bez ostrzezen
+    int rem = (int)(g_trkEnd - NowSec());
+    static const int T[3] = {180, 120, 60};
+    static const wchar_t* M[3] = { L"The tremors show signs of slowing.", L"The corruption begins to fade.", L"The corruption has all but dissipated." };
+    for (int i = 0; i < 3; i++)
+        if (rem <= T[i] && rem > T[i] - 30 && !(g_phaseMask & (1 << i))) { g_phaseMask |= 1 << i; Chat(M[i], 0, 0); }
+    if (rem <= 0 && rem > -60 && !g_fadeSent) { g_fadeSent = true; Chat(L"The corrupted tremors fade from ", g_trkName, L"."); }
+}
 
 static int TextWidth(const wchar_t* t) {
     DWORD w = 0, s = 0;
@@ -92,6 +147,7 @@ static void Draw() {
             s_lastZone = zone; s_lastAnn = ann;
         }
         if (g_fresh) { g_fresh = false; g_prevAnn = ann; Log("wejscie do gry: stan poczatkowy ann=%d - ignoruje (stary z poprzedniej gry)", (int)ann); }
+        PhaseMessages(ann && !g_fresh, zone, sLo);
         if (ann && !g_prevAnn) {
             const char* n = (const char*)(g_qol + Q_NAMES + zone * 40);
             char full[200]; full[0] = 0;
@@ -117,7 +173,7 @@ static void Draw() {
 
         DWORD old = g_setFont((DWORD)g_fontTitle);
         int w1 = TextWidth(g_title);
-        g_drawText(g_title, (W - w1) / 2, y, (DWORD)g_colTitle, 0);
+        g_drawText(g_title, (W - w1) / 2 + g_titleDx, y, (DWORD)g_colTitle, 0);
 
         g_setFont((DWORD)g_fontName);
         int maxw = W * 9 / 10;
@@ -189,6 +245,8 @@ static DWORD WINAPI Worker(LPVOID) {
     g_colTitle  = GetPrivateProfileIntA("banner", "color_title", 11, ini);
     g_colName   = GetPrivateProfileIntA("banner", "color_name", 0, ini);
     g_yPercent  = GetPrivateProfileIntA("banner", "y_percent", 16, ini);
+    g_phase     = GetPrivateProfileIntA("banner", "phase_messages", 1, ini);
+    g_titleDx   = GetPrivateProfileIntA("banner", "title_dx", 16, ini);
     char t[64]; GetPrivateProfileStringA("banner", "title", "TERROR ZONE", t, sizeof t, ini);
     for (int i = 0; i < 63; i++) { g_title[i] = (wchar_t)(unsigned char)t[i]; if (!t[i]) break; }
     g_title[63] = 0;
