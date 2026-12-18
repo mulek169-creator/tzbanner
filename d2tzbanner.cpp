@@ -57,6 +57,7 @@ static wchar_t g_title[64] = L"TERROR ZONE";
 
 // stan
 static bool  g_prevAnn;
+static bool  g_fresh = true;         // pierwsza klatka po wejsciu do gry: stan z poprzedniej gry ignorujemy
 static bool  g_show;
 static DWORD g_t0;
 static DWORD g_lastCall;
@@ -76,9 +77,9 @@ static void Draw() {
     __try {
         DWORD now = GetTickCount();
         // hak jest wolany co klatke tylko w grze; dluzsza przerwa = bylismy w menu / nowa gra
-        if (now - g_lastCall > 1500) { g_prevAnn = false; g_show = false; }
+        if (now - g_lastCall > 1500) { g_prevAnn = false; g_show = false; g_fresh = true; }
         g_lastCall = now;
-        if (*(DWORD*)(g_client + OFF_INGAME) != 1) { g_prevAnn = false; g_show = false; return; }
+        if (*(DWORD*)(g_client + OFF_INGAME) != 1) { g_prevAnn = false; g_show = false; g_fresh = true; return; }
         int zone  = *(int*)(g_qol + Q_ZONE);
         int count = *(int*)(g_qol + Q_AREAS);
         DWORD sLo = *(DWORD*)(g_qol + Q_START),     sHi = *(DWORD*)(g_qol + Q_START + 4);
@@ -90,6 +91,7 @@ static void Draw() {
             Log("stan: zone=%d areas=%d start=%08lx:%08lx ann=%08lx:%08lx oglosona=%d", zone, count, (unsigned long)sHi, (unsigned long)sLo, (unsigned long)aHi, (unsigned long)aLo, (int)ann);
             s_lastZone = zone; s_lastAnn = ann;
         }
+        if (g_fresh) { g_fresh = false; g_prevAnn = ann; Log("wejscie do gry: stan poczatkowy ann=%d - ignoruje (stary z poprzedniej gry)", (int)ann); }
         if (ann && !g_prevAnn) {
             const char* n = (const char*)(g_qol + Q_NAMES + zone * 40);
             char full[200]; full[0] = 0;
