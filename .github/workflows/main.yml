@@ -1,0 +1,20 @@
+name: Build d2tzbanner x86
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+      - name: Build
+        run: cl /nologo /LD /O2 /MT /EHa d2tzbanner.cpp /Fe:d2tzbanner.dll user32.lib kernel32.lib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: d2tzbanner
+          path: |
+            d2tzbanner.dll
+            d2tzbanner.ini
