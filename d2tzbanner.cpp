@@ -69,8 +69,8 @@ static char    g_ini[MAX_PATH];
 
 // ---- komunikaty faz strefy na czacie (jak w D2R) ----
 static const DWORD Q_END     = 0x585F8;   // 64 bit: koniec strefy (sekundy)
-static const DWORD Q_PRINT   = 0x5BA24;   // wskaznik funkcji PrintGameString (cdecl: wchar_t* tekst, int kolor)
-typedef void (__cdecl *PrintFn)(const wchar_t*, int);
+static const DWORD Q_PRINT   = 0x5BA24;   // wskaznik funkcji PrintGameString (stdcall: wchar_t* tekst, int kolor)
+typedef void (__stdcall *PrintFn)(const wchar_t*, int);   // D2Client PrintGameString: stdcall (callee czysci stos)
 static int      g_phase = 1;              // ini: phase_messages
 static bool     g_haveTrk;
 static DWORD    g_trkStart, g_trkEnd;
