@@ -121,6 +121,50 @@ static void PhaseMessages(bool ann, int zone, DWORD sLo) {
     if (rem <= 0 && rem > -60 && !g_fadeSent) { g_fadeSent = true; Chat(L"The corrupted tremors fade from ", g_trkName, L"."); }
 }
 
+// ---- napis "Terrorized" po wejsciu do lokacji nalezacej do aktywnej strefy (jak w D2R) ----
+static const DWORD OFF_PLAYER = 0x11D050;   // D2Client: wskaznik na jednostke gracza
+typedef void* (__stdcall *GetRoomFn)(void*);   // D2Common#10846: jednostka -> pokoj
+typedef int   (__stdcall *GetLevelNoFn)(void*);// D2Common#10691: pokoj -> numer lokacji
+static GetRoomFn g_getRoom; static GetLevelNoFn g_getLevelNo;
+static int   g_terrSeconds = 6;
+static int   g_terrY = 30;
+static wchar_t g_terrText[40] = L"Terrorized";
+static int  g_prevArea = -1; static bool g_prevIn; static bool g_terrShow; static DWORD g_terrT0;
+
+static int CurArea() {
+    if (!g_getRoom || !g_getLevelNo) return -1;
+    void* pl = *(void**)(g_client + OFF_PLAYER);
+    if (!pl) return -1;
+    void* room = g_getRoom(pl);
+    if (!room) return -1;
+    int id = g_getLevelNo(room);
+    return (id > 0 && id < 200) ? id : -1;
+}
+// czy lokacja 'area' (id z Levels.txt) nalezy do aktywnej grupy
+static bool InGroup(int area, int zone) {
+    int count = *(int*)(g_qol + Q_AREAS);
+    int* ids = (int*)(g_qol + 0x580E0); int* inv = (int*)(g_qol + 0x58360);
+    for (int a = 0; a < count; a++) if (ids[a] == area) return inv[a] == inv[zone];
+    return false;
+}
+static void TerrorizedStep(DWORD now, bool ann, int zone, bool fresh) {
+    if (g_terrSeconds <= 0) return;
+    int cur = CurArea();
+    bool in = ann && cur > 0 && InGroup(cur, zone);
+    if (fresh) { g_prevIn = in; g_prevArea = cur; }                  // stary stan z poprzedniej gry
+    else if (in && (!g_prevIn || cur != g_prevArea)) { g_terrShow = true; g_terrT0 = now; Log("terrorized: lokacja %d, strefa %d", cur, zone); }
+    if (!in) g_terrShow = false;
+    g_prevIn = in; g_prevArea = cur;
+    if (!g_terrShow) return;
+    if (now - g_terrT0 >= (DWORD)g_terrSeconds * 1000u) { g_terrShow = false; return; }
+    int W = *(int*)(g_client + OFF_SCR_W), H = *(int*)(g_client + OFF_SCR_H);
+    if (W < 320 || W > 8000 || H < 200 || H > 5000) return;
+    DWORD old = g_setFont((DWORD)g_fontName);
+    DWORD w = 0, sz = 0; g_textSize(g_terrText, &w, &sz);
+    g_drawText(g_terrText, (W - (int)w) / 2, H * g_terrY / 100, 11, 0);
+    g_setFont(old);
+}
+
 static int TextWidth(const wchar_t* t) {
     DWORD w = 0, s = 0;
     g_textSize(t, &w, &s);
@@ -146,8 +190,10 @@ static void Draw() {
             Log("stan: zone=%d areas=%d start=%08lx:%08lx ann=%08lx:%08lx oglosona=%d", zone, count, (unsigned long)sHi, (unsigned long)sLo, (unsigned long)aHi, (unsigned long)aLo, (int)ann);
             s_lastZone = zone; s_lastAnn = ann;
         }
+        bool g_fresh_frame = g_fresh;
         if (g_fresh) { g_fresh = false; g_prevAnn = ann; Log("wejscie do gry: stan poczatkowy ann=%d - ignoruje (stary z poprzedniej gry)", (int)ann); }
         PhaseMessages(ann && !g_fresh, zone, sLo);
+        TerrorizedStep(now, ann && zone >= 0 && zone < count, zone, g_fresh_frame);
         if (ann && !g_prevAnn) {
             const char* n = (const char*)(g_qol + Q_NAMES + zone * 40);
             char full[200]; full[0] = 0;
@@ -246,6 +292,9 @@ static DWORD WINAPI Worker(LPVOID) {
     g_colName   = GetPrivateProfileIntA("banner", "color_name", 0, ini);
     g_yPercent  = GetPrivateProfileIntA("banner", "y_percent", 16, ini);
     g_phase     = GetPrivateProfileIntA("banner", "phase_messages", 1, ini);
+    g_terrSeconds = GetPrivateProfileIntA("banner", "terrorized_seconds", 6, ini);
+    g_terrY     = GetPrivateProfileIntA("banner", "terrorized_y_percent", 30, ini);
+    { char tt[40]; GetPrivateProfileStringA("banner", "terrorized_text", "Terrorized", tt, sizeof tt, ini); int q = 0; for (; q < 39 && tt[q]; q++) g_terrText[q] = (wchar_t)(unsigned char)tt[q]; g_terrText[q] = 0; }
     g_titleDx   = GetPrivateProfileIntA("banner", "title_dx", 16, ini);
     char t[64]; GetPrivateProfileStringA("banner", "title", "TERROR ZONE", t, sizeof t, ini);
     for (int i = 0; i < 63; i++) { g_title[i] = (wchar_t)(unsigned char)t[i]; if (!t[i]) break; }
@@ -282,6 +331,9 @@ static DWORD WINAPI Worker(LPVOID) {
     if (!ok) { Log("qol.dll to nie ta wersja - nic nie robie"); return 0; }
 
     Log("wersje D2Client i qol.dll OK");
+    { HMODULE cm = 0; for (int i = 0; i < 600 && !(cm = GetModuleHandleA("D2Common.dll")); i++) Sleep(100);
+      if (cm) { g_getRoom = (GetRoomFn)GetProcAddress(cm, (LPCSTR)(ULONG_PTR)10846); g_getLevelNo = (GetLevelNoFn)GetProcAddress(cm, (LPCSTR)(ULONG_PTR)10691); }
+      Log("D2Common: room=%p level=%p", g_getRoom, g_getLevelNo); }
     g_setFont  = (SetFontFn) GetProcAddress(win, (LPCSTR)(ULONG_PTR)ORD_SETFONT);
     g_drawText = (DrawTextFn)GetProcAddress(win, (LPCSTR)(ULONG_PTR)ORD_DRAWTEXT);
     g_textSize = (TextSizeFn)GetProcAddress(win, (LPCSTR)(ULONG_PTR)ORD_TEXTSIZE);
