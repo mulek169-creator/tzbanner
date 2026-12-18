@@ -1,0 +1,212 @@
+// d2tzbanner - duzy napis na ekranie przy Terror Zone (jak w D2R), widoczny przez N sekund po komunikacie na czacie.
+// Nic w grze ani w qol.dll nie jest lataane na stale. DLL:
+//  1) czeka az zaladuja sie D2Client.dll, D2Win.dll i qol.dll,
+//  2) podmienia w tablicy importow D2Client.dll wpis D2Win#10124 (wolany RAZ NA KLATKE w funkcji rysujacej HUD)
+//     na maly stub, ktory najpierw rysuje napis, a potem wywoluje oryginalna funkcje z nietknietymi rejestrami i stosem,
+//  3) czyta ze stanu qol.dll, czy strefa jest juz oglosona (to samo, co daje komunikat na czacie) i jaka ma nazwe grupy.
+// Rysowanie: D2Win#10047 SetFont, #10076 DrawText, #10179 GetTextSize (tak samo, jak uzywa ich qol_ui.dll).
+#include <windows.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include <wchar.h>
+
+// ---- D2Client 1.13d (RVA) ----
+static const DWORD OFF_INGAME  = 0xF79E0;   // 1 = w grze
+static const DWORD OFF_SCR_W   = 0xF7034;   // szerokosc ekranu gry (po D2GL tez)
+static const DWORD OFF_SCR_H   = 0xF7038;   // wysokosc ekranu gry
+static const WORD  ORD_HOOK    = 10124;     // D2Win: wolane raz na klatke z D2Client+0x1D791
+// ---- D2Win ordinaly ----
+static const WORD ORD_SETFONT  = 10047;     // DWORD __fastcall SetFont(DWORD font) -> poprzednia czcionka
+static const WORD ORD_DRAWTEXT = 10076;     // void __fastcall DrawText(wchar_t* t, int x, int y, DWORD color, DWORD unk)
+static const WORD ORD_TEXTSIZE = 10179;     // DWORD __fastcall GetTextSize(wchar_t* t, DWORD* width, DWORD* second)
+// ---- qol.dll (RVA, ImageBase 0x10000000) ----
+static const DWORD Q_CHECK     = 0x6426;    // tu jest: 8B 35 <adres QOL_BONUS>  (rozpoznanie wersji)
+static const DWORD Q_BONUS     = 0x58018;
+static const DWORD Q_ZONE      = 0x58004;   // int: aktualna strefa (<0 = brak)
+static const DWORD Q_COUNT     = 0x585EC;   // int: liczba stref
+static const DWORD Q_START     = 0x58600;   // 64 bit: poczatek strefy (czas)
+static const DWORD Q_ANNOUNCED = 0x58050;   // 64 bit: poczatek strefy, ktora juz oglosono na czacie
+static const DWORD Q_NAMES     = 0x59715;   // nazwy stref: 40 bajtow na strefe
+
+typedef DWORD (__fastcall *SetFontFn)(DWORD);
+typedef void  (__fastcall *DrawTextFn)(const wchar_t*, int, int, DWORD, DWORD);
+typedef DWORD (__fastcall *TextSizeFn)(const wchar_t*, DWORD*, DWORD*);
+
+static FILE* g_log;
+static void Log(const char* fmt, ...) {
+    if (!g_log) return;
+    va_list a; va_start(a, fmt); vfprintf(g_log, fmt, a); va_end(a);
+    fputc('\n', g_log); fflush(g_log);
+}
+
+static char g_dir[MAX_PATH];
+static BYTE *g_client, *g_qol;
+static SetFontFn  g_setFont;
+static DrawTextFn g_drawText;
+static TextSizeFn g_textSize;
+static DWORD g_orig;                 // oryginalny wskaznik z IAT
+static volatile LONG g_dead;         // 1 = wylaczone po bledzie
+
+// ustawienia
+static int   g_seconds = 10;
+static int   g_fontTitle = 1, g_fontName = 4;
+static int   g_colTitle = 11, g_colName = 0;   // 11 = fioletowy, 0 = bialy
+static int   g_yPercent = 16;
+static wchar_t g_title[64] = L"TERROR ZONE";
+
+// stan
+static bool  g_prevAnn;
+static bool  g_show;
+static DWORD g_t0;
+static DWORD g_lastCall;
+static wchar_t g_name[48];
+
+static int TextWidth(const wchar_t* t) {
+    DWORD w = 0, s = 0;
+    g_textSize(t, &w, &s);
+    return (int)w;
+}
+
+static void Draw() {
+    if (g_dead) return;
+    __try {
+        DWORD now = GetTickCount();
+        // hak jest wolany co klatke tylko w grze; dluzsza przerwa = bylismy w menu / nowa gra
+        if (now - g_lastCall > 1500) { g_prevAnn = false; g_show = false; }
+        g_lastCall = now;
+        if (*(DWORD*)(g_client + OFF_INGAME) != 1) { g_prevAnn = false; g_show = false; return; }
+        int zone  = *(int*)(g_qol + Q_ZONE);
+        int count = *(int*)(g_qol + Q_COUNT);
+        DWORD sLo = *(DWORD*)(g_qol + Q_START),     sHi = *(DWORD*)(g_qol + Q_START + 4);
+        DWORD aLo = *(DWORD*)(g_qol + Q_ANNOUNCED), aHi = *(DWORD*)(g_qol + Q_ANNOUNCED + 4);
+        bool ann = zone >= 0 && zone < count && sLo == aLo && sHi == aHi;
+        if (ann && !g_prevAnn) {
+            const char* n = (const char*)(g_qol + Q_NAMES + zone * 40);
+            int i = 0;
+            for (; i < 39 && n[i]; i++) g_name[i] = (wchar_t)(unsigned char)n[i];
+            g_name[i] = 0;
+            g_show = i > 0;
+            g_t0 = now;
+            Log("banner: zone %d \"%s\" for %d s", zone, n, g_seconds);
+        }
+        if (!ann) g_show = false;
+        g_prevAnn = ann;
+        if (!g_show) return;
+        if (now - g_t0 >= (DWORD)g_seconds * 1000u) { g_show = false; return; }
+
+        int W = *(int*)(g_client + OFF_SCR_W);
+        int H = *(int*)(g_client + OFF_SCR_H);
+        if (W < 320 || W > 8000 || H < 200 || H > 5000) return;
+        int y = H * g_yPercent / 100;
+
+        DWORD old = g_setFont((DWORD)g_fontTitle);
+        int w1 = TextWidth(g_title);
+        g_drawText(g_title, (W - w1) / 2, y, (DWORD)g_colTitle, 0);
+
+        g_setFont((DWORD)g_fontName);
+        int w2 = TextWidth(g_name);
+        int step = (g_fontName >= 4 && g_fontName <= 7) ? 36 : 22;
+        g_drawText(g_name, (W - w2) / 2, y + step, (DWORD)g_colName, 0);
+
+        g_setFont(old);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_dead = 1;
+    }
+}
+
+__declspec(naked) static void HookStub() {
+    __asm {
+        pushfd
+        pushad
+        call Draw
+        popad
+        popfd
+        jmp dword ptr [g_orig]
+    }
+}
+
+static DWORD* FindImportSlot(BYTE* mod, const char* dll, WORD ordinal) {
+    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)mod;
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(mod + dos->e_lfanew);
+    DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+    if (!rva) return 0;
+    for (IMAGE_IMPORT_DESCRIPTOR* d = (IMAGE_IMPORT_DESCRIPTOR*)(mod + rva); d->Name; d++) {
+        if (_stricmp((const char*)(mod + d->Name), dll) != 0) continue;
+        DWORD* oft = (DWORD*)(mod + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
+        DWORD* ft  = (DWORD*)(mod + d->FirstThunk);
+        for (int k = 0; oft[k]; k++)
+            if ((oft[k] & 0x80000000u) && (oft[k] & 0xFFFF) == ordinal) return &ft[k];
+    }
+    return 0;
+}
+
+static DWORD WINAPI Worker(LPVOID) {
+    char ini[MAX_PATH]; wsprintfA(ini, "%sd2tzbanner.ini", g_dir);
+    int enabled = GetPrivateProfileIntA("banner", "enabled", 1, ini);
+    int logging = GetPrivateProfileIntA("banner", "logging", 0, ini);
+    g_seconds   = GetPrivateProfileIntA("banner", "seconds", 10, ini);
+    g_fontTitle = GetPrivateProfileIntA("banner", "font_title", 1, ini);
+    g_fontName  = GetPrivateProfileIntA("banner", "font_name", 4, ini);
+    g_colTitle  = GetPrivateProfileIntA("banner", "color_title", 11, ini);
+    g_colName   = GetPrivateProfileIntA("banner", "color_name", 0, ini);
+    g_yPercent  = GetPrivateProfileIntA("banner", "y_percent", 16, ini);
+    char t[64]; GetPrivateProfileStringA("banner", "title", "TERROR ZONE", t, sizeof t, ini);
+    for (int i = 0; i < 63; i++) { g_title[i] = (wchar_t)(unsigned char)t[i]; if (!t[i]) break; }
+    g_title[63] = 0;
+    if (g_seconds < 1) g_seconds = 1; if (g_seconds > 120) g_seconds = 120;
+    if (g_fontTitle < 0 || g_fontTitle > 13) g_fontTitle = 1;
+    if (g_fontName < 0 || g_fontName > 13) g_fontName = 4;
+    if (logging) { char lp[MAX_PATH]; wsprintfA(lp, "%sd2tzbanner.log", g_dir); g_log = fopen(lp, "w"); }
+    Log("d2tzbanner start: enabled=%d seconds=%d fonts=%d/%d colors=%d/%d y=%d%%", enabled, g_seconds, g_fontTitle, g_fontName, g_colTitle, g_colName, g_yPercent);
+    if (!enabled) return 0;
+
+    HMODULE client = 0, win = 0, qol = 0;
+    for (int i = 0; i < 1200 && !(client = GetModuleHandleA("D2Client.dll")); i++) Sleep(100);
+    for (int i = 0; i < 1200 && !(win = GetModuleHandleA("D2Win.dll")); i++) Sleep(100);
+    for (int i = 0; i < 1200 && !(qol = GetModuleHandleA("qol.dll")); i++) Sleep(100);
+    if (!client || !win || !qol) { Log("brak modulu: client=%p win=%p qol=%p", client, win, qol); return 0; }
+    g_client = (BYTE*)client; g_qol = (BYTE*)qol;
+
+    // wersja D2Client: 1.13d ma znacznik czasu 0x4E9DE60A
+    bool ok = false;
+    __try {
+        IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)g_client;
+        IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(g_client + dos->e_lfanew);
+        ok = nt->FileHeader.TimeDateStamp == 0x4E9DE60A;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+    if (!ok) { Log("D2Client to nie 1.13d - nic nie robie"); return 0; }
+
+    // wersja qol.dll
+    ok = false;
+    __try {
+        ok = g_qol[Q_CHECK] == 0x8B && g_qol[Q_CHECK + 1] == 0x35 &&
+             *(DWORD*)(g_qol + Q_CHECK + 2) == (DWORD)(g_qol + Q_BONUS);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+    if (!ok) { Log("qol.dll to nie ta wersja - nic nie robie"); return 0; }
+
+    g_setFont  = (SetFontFn) GetProcAddress(win, (LPCSTR)(ULONG_PTR)ORD_SETFONT);
+    g_drawText = (DrawTextFn)GetProcAddress(win, (LPCSTR)(ULONG_PTR)ORD_DRAWTEXT);
+    g_textSize = (TextSizeFn)GetProcAddress(win, (LPCSTR)(ULONG_PTR)ORD_TEXTSIZE);
+    if (!g_setFont || !g_drawText || !g_textSize) { Log("brak funkcji D2Win"); return 0; }
+
+    DWORD* slot = FindImportSlot(g_client, "D2Win.dll", ORD_HOOK);
+    if (!slot) { Log("nie znaleziono importu D2Win#%d w D2Client", ORD_HOOK); return 0; }
+    DWORD oldProt;
+    if (!VirtualProtect(slot, 4, PAGE_READWRITE, &oldProt)) { Log("VirtualProtect nie powiodl sie"); return 0; }
+    g_orig = *slot;
+    *slot = (DWORD)(ULONG_PTR)&HookStub;
+    VirtualProtect(slot, 4, oldProt, &oldProt);
+    Log("hak zalozony: D2Client IAT %p, oryginal %08lx", slot, (unsigned long)g_orig);
+    return 0;
+}
+
+BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(h);
+        GetModuleFileNameA(h, g_dir, MAX_PATH);
+        char* s = strrchr(g_dir, '\\'); if (s) s[1] = 0;
+        CreateThread(0, 0, Worker, 0, 0, 0);
+    }
+    return TRUE;
+}
