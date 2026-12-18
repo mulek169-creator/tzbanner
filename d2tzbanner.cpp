@@ -24,7 +24,7 @@ static const WORD ORD_TEXTSIZE = 10179;     // DWORD __fastcall GetTextSize(wcha
 static const DWORD Q_CHECK     = 0x6426;    // tu jest: 8B 35 <adres QOL_BONUS>  (rozpoznanie wersji)
 static const DWORD Q_BONUS     = 0x58018;
 static const DWORD Q_ZONE      = 0x58004;   // int: aktualna strefa (<0 = brak)
-static const DWORD Q_COUNT     = 0x585EC;   // int: liczba stref
+static const DWORD Q_AREAS     = 0x580DC;   // int: liczba obszarow (indeksow) - 'zone' to indeks obszaru, nie numer strefy
 static const DWORD Q_START     = 0x58600;   // 64 bit: poczatek strefy (czas)
 static const DWORD Q_ANNOUNCED = 0x58050;   // 64 bit: poczatek strefy, ktora juz oglosono na czacie
 static const DWORD Q_NAMES     = 0x59715;   // nazwy stref: 40 bajtow na strefe
@@ -77,10 +77,16 @@ static void Draw() {
         g_lastCall = now;
         if (*(DWORD*)(g_client + OFF_INGAME) != 1) { g_prevAnn = false; g_show = false; return; }
         int zone  = *(int*)(g_qol + Q_ZONE);
-        int count = *(int*)(g_qol + Q_COUNT);
+        int count = *(int*)(g_qol + Q_AREAS);
         DWORD sLo = *(DWORD*)(g_qol + Q_START),     sHi = *(DWORD*)(g_qol + Q_START + 4);
         DWORD aLo = *(DWORD*)(g_qol + Q_ANNOUNCED), aHi = *(DWORD*)(g_qol + Q_ANNOUNCED + 4);
-        bool ann = zone >= 0 && zone < count && sLo == aLo && sHi == aHi;
+        bool ann = zone >= 0 && zone < count && count <= 160 && sLo == aLo && sHi == aHi;
+        static int s_lastZone = -2; static bool s_lastAnn = false; static bool s_first = true;
+        if (s_first) { s_first = false; Log("hak dziala: pierwsza klatka w grze"); }
+        if (zone != s_lastZone || ann != s_lastAnn) {
+            Log("stan: zone=%d areas=%d start=%08lx:%08lx ann=%08lx:%08lx oglosona=%d", zone, count, (unsigned long)sHi, (unsigned long)sLo, (unsigned long)aHi, (unsigned long)aLo, (int)ann);
+            s_lastZone = zone; s_lastAnn = ann;
+        }
         if (ann && !g_prevAnn) {
             const char* n = (const char*)(g_qol + Q_NAMES + zone * 40);
             int i = 0;
@@ -115,15 +121,10 @@ static void Draw() {
     }
 }
 
-__declspec(naked) static void HookStub() {
-    __asm {
-        pushfd
-        pushad
-        call Draw
-        popad
-        popfd
-        jmp dword ptr [g_orig]
-    }
+// D2Win#10124 to funkcja bez argumentow (void, zwykle "ret"), wiec zwykly wrapper wystarcza.
+static void __cdecl HookFn() {
+    Draw();
+    ((void (__cdecl*)())g_orig)();
 }
 
 static DWORD* FindImportSlot(BYTE* mod, const char* dll, WORD ordinal) {
@@ -185,17 +186,26 @@ static DWORD WINAPI Worker(LPVOID) {
     } __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
     if (!ok) { Log("qol.dll to nie ta wersja - nic nie robie"); return 0; }
 
+    Log("wersje D2Client i qol.dll OK");
     g_setFont  = (SetFontFn) GetProcAddress(win, (LPCSTR)(ULONG_PTR)ORD_SETFONT);
     g_drawText = (DrawTextFn)GetProcAddress(win, (LPCSTR)(ULONG_PTR)ORD_DRAWTEXT);
     g_textSize = (TextSizeFn)GetProcAddress(win, (LPCSTR)(ULONG_PTR)ORD_TEXTSIZE);
     if (!g_setFont || !g_drawText || !g_textSize) { Log("brak funkcji D2Win"); return 0; }
 
+    Log("moduly: client=%p win=%p qol=%p; czekam na wejscie do gry, potem zakladam hak", client, win, qol);
+    for (;;) {
+        DWORD ig = 0;
+        __try { ig = *(DWORD*)(g_client + OFF_INGAME); } __except (EXCEPTION_EXECUTE_HANDLER) { ig = 0; }
+        if (ig == 1) break;
+        Sleep(500);
+    }
+    Log("w grze - zakladam hak");
     DWORD* slot = FindImportSlot(g_client, "D2Win.dll", ORD_HOOK);
     if (!slot) { Log("nie znaleziono importu D2Win#%d w D2Client", ORD_HOOK); return 0; }
     DWORD oldProt;
     if (!VirtualProtect(slot, 4, PAGE_READWRITE, &oldProt)) { Log("VirtualProtect nie powiodl sie"); return 0; }
     g_orig = *slot;
-    *slot = (DWORD)(ULONG_PTR)&HookStub;
+    *slot = (DWORD)(ULONG_PTR)&HookFn;
     VirtualProtect(slot, 4, oldProt, &oldProt);
     Log("hak zalozony: D2Client IAT %p, oryginal %08lx", slot, (unsigned long)g_orig);
     return 0;
