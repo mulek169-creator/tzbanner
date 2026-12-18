@@ -60,7 +60,10 @@ static bool  g_prevAnn;
 static bool  g_show;
 static DWORD g_t0;
 static DWORD g_lastCall;
-static wchar_t g_name[48];
+static wchar_t g_name[100];          // pelna nazwa (z [names] w ini albo krotka z qol.dll)
+static wchar_t g_line1[100], g_line2[100];
+static bool    g_laid;               // czy nazwa jest juz podzielona na linie
+static char    g_ini[MAX_PATH];
 
 static int TextWidth(const wchar_t* t) {
     DWORD w = 0, s = 0;
@@ -89,10 +92,14 @@ static void Draw() {
         }
         if (ann && !g_prevAnn) {
             const char* n = (const char*)(g_qol + Q_NAMES + zone * 40);
+            char full[200]; full[0] = 0;
+            GetPrivateProfileStringA("names", n, "", full, sizeof full, g_ini);   // pelna nazwa z d2tzbanner.ini
+            const char* src = full[0] ? full : n;
             int i = 0;
-            for (; i < 39 && n[i]; i++) g_name[i] = (wchar_t)(unsigned char)n[i];
+            for (; i < 95 && src[i]; i++) g_name[i] = (wchar_t)(unsigned char)src[i];
             g_name[i] = 0;
             g_show = i > 0;
+            g_laid = false;
             g_t0 = now;
             Log("banner: zone %d \"%s\" for %d s", zone, n, g_seconds);
         }
@@ -111,9 +118,36 @@ static void Draw() {
         g_drawText(g_title, (W - w1) / 2, y, (DWORD)g_colTitle, 0);
 
         g_setFont((DWORD)g_fontName);
-        int w2 = TextWidth(g_name);
+        int maxw = W * 9 / 10;
+        if (!g_laid) {
+            g_laid = true;
+            int len = (int)wcslen(g_name);
+            wcscpy(g_line1, g_name); g_line2[0] = 0;
+            if (TextWidth(g_name) > maxw) {
+                // najlepszy podzial na spacji: minimalizuj szerszą z dwoch linii
+                int best = -1, bestw = 0x7fffffff;
+                for (int i = 1; i < len - 1; i++) {
+                    if (g_name[i] != L' ') continue;
+                    wchar_t a[100], b[100];
+                    wcsncpy(a, g_name, i); a[i] = 0;
+                    wcscpy(b, g_name + i + 1);
+                    int wa = TextWidth(a), wb = TextWidth(b);
+                    int m = wa > wb ? wa : wb;
+                    if (m < bestw) { bestw = m; best = i; }
+                }
+                if (best > 0) {
+                    wcsncpy(g_line1, g_name, best); g_line1[best] = 0;
+                    wcscpy(g_line2, g_name + best + 1);
+                }
+            }
+        }
         int step = (g_fontName >= 4 && g_fontName <= 7) ? 36 : 22;
-        g_drawText(g_name, (W - w2) / 2, y + step, (DWORD)g_colName, 0);
+        int w2 = TextWidth(g_line1);
+        g_drawText(g_line1, (W - w2) / 2, y + step, (DWORD)g_colName, 0);
+        if (g_line2[0]) {
+            int w3 = TextWidth(g_line2);
+            g_drawText(g_line2, (W - w3) / 2, y + step * 2, (DWORD)g_colName, 0);
+        }
 
         g_setFont(old);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -144,6 +178,7 @@ static DWORD* FindImportSlot(BYTE* mod, const char* dll, WORD ordinal) {
 
 static DWORD WINAPI Worker(LPVOID) {
     char ini[MAX_PATH]; wsprintfA(ini, "%sd2tzbanner.ini", g_dir);
+    lstrcpyA(g_ini, ini);
     int enabled = GetPrivateProfileIntA("banner", "enabled", 1, ini);
     int logging = GetPrivateProfileIntA("banner", "logging", 0, ini);
     g_seconds   = GetPrivateProfileIntA("banner", "seconds", 10, ini);
